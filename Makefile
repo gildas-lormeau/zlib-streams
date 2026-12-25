@@ -301,6 +301,8 @@ run_all_tests: dist/zlib-streams-dev.wasm
 	# Bytes after the end of the stream rejected, as the platform inflaters do
 	@node src/wasm/tests/test_trailing_data.js dist/zlib-streams-dev.wasm
 	@node src/wasm/tests/test_unknown_format.js dist/zlib-streams-dev.wasm
+	# No output produced before the reader asks for it, so a bomb cannot expand ahead of a cancel
+	@node src/wasm/tests/test_output_backpressure.js dist/zlib-streams-dev.wasm
 	@echo "Completed run_all_tests"
 
 dist/zlib-streams-dev.wasm: $(WASM_SRCS)
