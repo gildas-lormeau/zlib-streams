@@ -193,6 +193,9 @@ function _make(isCompress, type, options = {}) {
 		let offset = 0;
 		while (offset < chunk.length) {
 			await waitForDemand();
+			if (cancelled) {
+				throw cancelReason;
+			}
 			if (state.streamEnded) {
 				throw new Error("trailing data after the end of the stream");
 			}
@@ -236,6 +239,9 @@ function _make(isCompress, type, options = {}) {
 		const out = state.out;
 		while (true) {
 			await waitForDemand();
+			if (cancelled) {
+				throw cancelReason;
+			}
 			const result = process(state.streamHandle, 0, 0, out, outBufferSize, 4);
 			const code = (result >> 24) & 0xff;
 			const signedCode = (code & 0x80) ? code - 256 : code;
@@ -255,9 +261,6 @@ function _make(isCompress, type, options = {}) {
 	async function waitForDemand() {
 		while (readableController.desiredSize <= 0 && !cancelled) {
 			await new Promise(resolve => resolveWrite = resolve);
-		}
-		if (cancelled) {
-			throw cancelReason;
 		}
 	}
 

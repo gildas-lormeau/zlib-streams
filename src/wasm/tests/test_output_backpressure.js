@@ -8,12 +8,15 @@
 // deflate64). The whole input is written at once and the bytes produced are counted through the
 // exports: a stream nobody reads may produce no more than the budget plus one buffer, a reader
 // taking one buffer and cancelling must stop the stream and reject the write, and a reader taking
-// everything must get the expected content.
+// everything must get the expected content. A cancel can also land between the end of a wait and the
+// next process call, when the zlib state is already freed, so it is tried at successive microtasks:
+// whatever the timing, nothing may be processed after it and the write must reject with its reason.
 
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 
 const SETTLE_DELAY = 50;
+const CANCEL_OFFSETS = 40;
 const OUTPUT_BUDGET = 1024 * 1024;
 const OUTPUT_BUFFER_LENGTH = 64 * 1024;
 const MAX_UNREAD_LENGTH = OUTPUT_BUDGET + OUTPUT_BUFFER_LENGTH;
@@ -29,11 +32,13 @@ await (async () => {
     const { instance } = await WebAssembly.instantiate(wasmBuf, { env: { emscripten_notify_memory_growth: () => { } } });
     const exports = instance.exports;
     let produced = 0;
+    let calls = 0;
     const countingExports = Object.assign({}, exports, {
         inflate_process: (...args) => count(exports.inflate_process(...args)),
         inflate9_process: (...args) => count(exports.inflate9_process(...args))
     });
     const count = result => {
+        calls++;
         produced += result & 0x00ffffff;
         return result;
     };
@@ -67,6 +72,22 @@ await (async () => {
         }
         if (writeOutcome != 'rejected') {
             failures.push(format + ': write ' + writeOutcome + ' after the reader cancelled');
+        }
+        for (let offset = 0; offset < CANCEL_OFFSETS; offset++) {
+            const raced = new mod.DecompressionStreamZlib(format);
+            const reason = new Error('cancelled at offset ' + offset);
+            const racedWrite = raced.writable.getWriter().write(compressed).then(() => 'resolved', error => error);
+            const racedReader = raced.readable.getReader();
+            for (let tick = 0; tick < offset; tick++) {
+                await null;
+            }
+            const racedCancel = racedReader.cancel(reason);
+            const callsAtCancel = calls;
+            const outcome = await racedWrite;
+            await racedCancel;
+            if (outcome !== reason || calls > callsAtCancel) {
+                failures.push(format + ': cancel at microtask ' + offset + ', ' + (calls - callsAtCancel) + ' process calls after it, write got ' + (outcome.message || outcome));
+            }
         }
         const complete = new mod.DecompressionStreamZlib(format);
         const completeWriter = complete.writable.getWriter();
