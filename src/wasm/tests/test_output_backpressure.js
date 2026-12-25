@@ -11,12 +11,16 @@
 // everything must get the expected content. A cancel can also land between the end of a wait and the
 // next process call, when the zlib state is already freed, so it is tried at successive microtasks:
 // whatever the timing, nothing may be processed after it and the write must reject with its reason.
+// Aborting the writable side while a write or a close waits for a reader that takes nothing must end
+// the wait, or abort() never settles since it runs once the operation in flight has.
 
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
+import { randomBytes } from 'crypto';
 
 const SETTLE_DELAY = 50;
 const CANCEL_OFFSETS = 40;
+const INPUT_PIECE_LENGTH = 32 * 1024;
 const OUTPUT_BUDGET = 1024 * 1024;
 const OUTPUT_BUFFER_LENGTH = 64 * 1024;
 const MAX_UNREAD_LENGTH = OUTPUT_BUDGET + OUTPUT_BUFFER_LENGTH;
@@ -34,6 +38,7 @@ await (async () => {
     let produced = 0;
     let calls = 0;
     const countingExports = Object.assign({}, exports, {
+        deflate_process: (...args) => count(exports.deflate_process(...args)),
         inflate_process: (...args) => count(exports.inflate_process(...args)),
         inflate9_process: (...args) => count(exports.inflate9_process(...args))
     });
@@ -45,6 +50,15 @@ await (async () => {
     const mod = await import('../api/zlib-streams.js');
     mod.setWasmExports(countingExports);
     const failures = [];
+    const checkAbort = async (label, stream, writer) => {
+        const reason = new Error(label);
+        await settle();
+        const outcome = await Promise.race([writer.abort(reason).then(() => 'settled', () => 'settled'), settle().then(() => 'pending')]);
+        const read = await Promise.race([stream.readable.getReader().read().then(() => 'resolved', error => error), settle().then(() => 'pending')]);
+        if (outcome != 'settled' || read !== reason) {
+            failures.push(label + ': abort ' + outcome + ', read got ' + (read.message || read));
+        }
+    };
     const streams = [
         { format: 'deflate-raw', compressed: bomb(20000, 0b11000101, 0), expectedLength: 1 + 20000 * 258 },
         { format: 'deflate64-raw', compressed: bomb(200, 0b11000101, 16), expectedLength: 1 + 200 * 65538 }
@@ -89,6 +103,11 @@ await (async () => {
                 failures.push(format + ': cancel at microtask ' + offset + ', ' + (calls - callsAtCancel) + ' process calls after it, write got ' + (outcome.message || outcome));
             }
         }
+        const aborted = new mod.DecompressionStreamZlib(format);
+        const abortedWriter = aborted.writable.getWriter();
+        abortedWriter.closed.catch(() => { });
+        abortedWriter.write(compressed).catch(() => { });
+        await checkAbort(format + ', abort during a write', aborted, abortedWriter);
         const complete = new mod.DecompressionStreamZlib(format);
         const completeWriter = complete.writable.getWriter();
         completeWriter.write(compressed).catch(() => { });
@@ -106,6 +125,19 @@ await (async () => {
             failures.push(format + ': read ' + length + ' bytes, expected ' + expectedLength + (valid ? '' : ', content differs'));
         }
     }
+    // one process call per write, until the queue is full and only close() is left to wait
+    const closing = new mod.CompressionStreamZlib('deflate-raw');
+    const closingWriter = closing.writable.getWriter();
+    closingWriter.closed.catch(() => { });
+    produced = 0;
+    while (produced < OUTPUT_BUDGET) {
+        await closingWriter.write(randomBytes(INPUT_PIECE_LENGTH));
+    }
+    const closed = closingWriter.close().then(() => 'resolved', () => 'rejected');
+    if (await Promise.race([closed, settle().then(() => 'pending')]) != 'pending') {
+        failures.push('close() did not wait for the reader');
+    }
+    await checkAbort('abort during a close', closing, closingWriter);
     if (failures.length) {
         for (const failure of failures) {
             console.error('FAIL', failure);
